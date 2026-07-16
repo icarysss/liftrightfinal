@@ -14,6 +14,8 @@ import '../services/emg_rep_detector.dart';
 import '../services/exercise_rep_thresholds.dart';
 import '../services/rep_form_summary.dart';
 import '../services/rep_phase_tracker.dart';
+import '../services/form_ai/form_ai_engine.dart';
+import '../services/form_ai/form_ai_models.dart';
 import '../widgets/live_tracking_feed.dart';
 
 class ActiveWorkoutScreen extends StatefulWidget {
@@ -96,6 +98,16 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
   double _lastJointAngle = 0;
   int _currentSet = 1;
 
+  // On-device tier-1 (ROM rules) + tier-2 (RF) form engine. Runs entirely on
+  // the phone from the same BLE telemetry the other consumers already receive;
+  // emits a per-rep verdict that drives the visual form banner below (NO haptic
+  // - the per-frame buzz stays owned by LiveTrackingFeed). Null for exercises
+  // that aren't one of the four tracked movements. Loaded async in initState;
+  // until then, and for unmatched exercises, no verdict is produced.
+  final FormAiModels _formAiModels = FormAiModels.instance;
+  FormAiEngine? _formAi;
+  FormVerdict? _lastVerdict;
+
   // Live AI Coach: periodic snapshot of the same IMU/EMG state already
   // being updated by _handleSample below (nothing about the BLE stream or
   // sample handling itself changes) sent to the backend for a short
@@ -123,6 +135,24 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
     // entirely in RAM - keeps a small editable tail (see DatasetRecorder.
     // flushPending) so a just-finished rep can still be flagged.
     _flushTimer = Timer.periodic(const Duration(seconds: 3), (_) => _recorder.flushPending());
+    _initFormAi();
+  }
+
+  /// Stand up the on-device form engine for this exercise. Loads the tier-2
+  /// model assets once (fast, local) then builds the engine; squat/RDL get a
+  /// tier-1-only engine (no model). Exercises outside the four tracked
+  /// movements leave [_formAi] null (no verdicts).
+  Future<void> _initFormAi() async {
+    final exercise = formExerciseFromName(widget.exerciseName);
+    if (exercise == null) return;
+    await _formAiModels.ensureLoaded();
+    if (!mounted) return;
+    setState(() {
+      _formAi = FormAiEngine(
+        exercise: exercise,
+        tier2Model: _formAiModels.forExercise(exercise),
+      );
+    });
   }
 
   @override
@@ -147,6 +177,10 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
     _tracker.addSample(data);
     _emgDetectorLeft.addSample(data);
     _recorder.addSample(data);
+    // On-device tier-1 + tier-2 form verdict. Returns non-null only when a rep
+    // just completed; drives the visual form banner (no haptic).
+    final verdict = _formAi?.addSampleMap(data);
+    if (verdict != null) _lastVerdict = verdict;
     if (_armSideSelectable) {
       _emgDetectorRight.addSample(data);
       _lastEmgValueRight = (data['slave_emg_envelope'] as num?)?.toDouble() ?? _lastEmgValueRight;
@@ -542,6 +576,10 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
                   rightRepCount: _emgDetectorRight.repCount,
                 ),
                 const SizedBox(height: 16),
+                if (_lastVerdict != null) ...[
+                  _buildFormVerdictBanner(),
+                  const SizedBox(height: 16),
+                ],
                 FilledButton.icon(
                   onPressed: _handleFlagLastRep,
                   icon: const Icon(Icons.flag, size: 20),
@@ -587,6 +625,74 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
     );
   }
 
+  /// Visual-only per-rep form verdict banner. Green when the last completed
+  /// rep passed both tiers, red with the corrective message when tier-1 (ROM)
+  /// or tier-2 (RF) flagged it. Deliberately NO haptic here - the per-frame
+  /// buzz stays owned by LiveTrackingFeed; this is the "banner only" surface
+  /// for the per-rep verdict.
+  Widget _buildFormVerdictBanner() {
+    final v = _lastVerdict;
+    if (v == null) return const SizedBox.shrink();
+    final good = v.good;
+    final color =
+        good ? AppColorsEnhanced.successGreen : AppColorsEnhanced.errorRed;
+    final bodyColor = Theme.of(context).brightness == Brightness.dark
+        ? Colors.white70
+        : AppColorsEnhanced.darkText;
+    final source = switch (v.source) {
+      FormVerdictSource.tier2 =>
+        'AI check · ${((v.probability ?? 0) * 100).round()}% confident',
+      FormVerdictSource.tier1 => 'Range-of-motion rule',
+      FormVerdictSource.good => 'Form OK',
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color, width: 1.5),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            good ? Icons.check_circle_rounded : Icons.error_outline_rounded,
+            color: color,
+            size: 26,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Rep ${v.repNumber} · ${good ? 'Good form' : 'Form check'}',
+                  style: TextStyle(
+                      fontWeight: FontWeight.w700, color: color, fontSize: 15),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  v.message,
+                  style: TextStyle(fontSize: 13.5, height: 1.25, color: bodyColor),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  source,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: color.withValues(alpha: 0.9),
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Hands off to the finish-set screen with this set's live results
   /// (current rep count, which set number this is) so it can display the
   /// actual performance instead of asking the user to type it back in.
@@ -620,6 +726,10 @@ class _ActiveWorkoutScreenState extends State<ActiveWorkoutScreen> {
         _emgDetectorLeft.reset();
         _emgDetectorRight.reset();
         _tracker.reset();
+        // New set: reset the form engine so rep 1 of this set is treated as
+        // rep 1 again (tier-2 skipped on the set's first rep).
+        _formAi?.resetForNewSet();
+        _lastVerdict = null;
         _currentSet++;
       });
     }

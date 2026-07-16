@@ -102,6 +102,13 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # On-device tier-2 form-error models (exported by liftright_export_model.py).
+  # Plain JSON Random Forests traversed in Dart at runtime - no ML runtime
+  # dependency. Regenerate with `python liftright_export_model.py`.
+  assets:
+    - flutter_assets/model_bicep_elbowdrift.json
+    - flutter_assets/model_tricep_snapback.json
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

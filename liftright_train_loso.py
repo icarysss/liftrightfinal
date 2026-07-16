@@ -68,6 +68,29 @@ FEATURES = [
     "duration_ms", "limb_is_left",
 ]
 
+# ---------------------------------------------------------------------------
+# DEPLOYABLE (on-phone) feature subset
+# ---------------------------------------------------------------------------
+# The 16-feature study above is the documented, defensible result. But two of
+# those features cannot be reproduced at LIVE inference time on the phone, so
+# the SHIPPING tier-2 models are retrained on the subset that can:
+#
+#   * offAxis (mean/peak/range) - the firmware computes offAxisDeg on the Slave
+#     from a calibrated hinge axis, but it is NEVER transmitted in the BLE
+#     SensorPacket, and the app has no faithful way to reconstruct it
+#     (dataset_recorder.dart leaves the column empty for exactly this reason).
+#   * limb_is_left - derived at training time from the recording filename. Live,
+#     the app always reads the single 'master' unit and the arm-side control is
+#     a manual label (defaults to left), so there is no reliable runtime source.
+#
+# Feeding placeholders for features the forest was fit on would put every live
+# rep off the training distribution, so instead we drop them and retrain. Run
+#   python liftright_train_loso.py --deploy-features
+# to LOSO-validate that bicep/tricep still clear their bars on this subset;
+# liftright_export_model.py ships models built on exactly DEPLOY_FEATURES.
+DEPLOY_DROP = ["mean_offAxis", "peak_offAxis", "offAxis_range", "limb_is_left"]
+DEPLOY_FEATURES = [f for f in FEATURES if f not in DEPLOY_DROP]
+
 RF_PARAMS = dict(n_estimators=300, random_state=42, n_jobs=-1,
                  class_weight="balanced_subsample")
 
@@ -154,7 +177,7 @@ def load(path, skip_sensor_check=False):
     return d
 
 
-def run_model(d, exercise, error, verbose=True):
+def run_model(d, exercise, error, verbose=True, features=FEATURES):
     """LOSO-evaluate one binary model. Returns (summary_dict, per_fold_df)."""
     s = d[d.exercise == exercise].copy()
     s = s[s.form_label.isin(["good", error])]
@@ -162,7 +185,7 @@ def run_model(d, exercise, error, verbose=True):
         print(f"\n!! no data for {exercise}/{error} -- skipping.")
         return None, None
 
-    X = s[FEATURES].values
+    X = s[features].values
     y = (s.form_label == error).astype(int).values     # 1 = error, 0 = good
     groups = s.person.values
 
@@ -247,12 +270,12 @@ def run_model(d, exercise, error, verbose=True):
     return summary, per_fold
 
 
-def feature_importance(d, exercise, error, top=8):
+def feature_importance(d, exercise, error, top=8, features=FEATURES):
     s = d[(d.exercise == exercise) & (d.form_label.isin(["good", error]))]
-    X = s[FEATURES].values
+    X = s[features].values
     y = (s.form_label == error).astype(int).values
     rf = RandomForestClassifier(**RF_PARAMS).fit(X, y)
-    return (pd.Series(rf.feature_importances_, index=FEATURES)
+    return (pd.Series(rf.feature_importances_, index=features)
             .sort_values(ascending=False).head(top))
 
 
@@ -264,20 +287,27 @@ def main():
                     help="do NOT auto-correct inverted IMU mounting (for comparison)")
     ap.add_argument("--save-models", action="store_true",
                     help="fit a final model per error on ALL people and save it")
+    ap.add_argument("--deploy-features", action="store_true",
+                    help="evaluate on the live-computable DEPLOY_FEATURES subset "
+                         "(drops offAxis + limb_is_left) - the shipping config")
     args = ap.parse_args()
+
+    feats = DEPLOY_FEATURES if args.deploy_features else FEATURES
+    print(f"Using {len(feats)} features"
+          f"{' (DEPLOY subset - shipping config)' if args.deploy_features else ' (full study)'}: {feats}")
 
     d = load(args.data, skip_sensor_check=args.skip_sensor_check)
 
     summaries, folds = [], []
     for ex, err in MODELS:
-        summ, pf = run_model(d, ex, err)
+        summ, pf = run_model(d, ex, err, features=feats)
         if summ is None:
             continue
         summaries.append(summ)
         pf.insert(0, "exercise", ex); pf.insert(1, "error", err)
         folds.append(pf)
         print("\n  Feature importance (top 8):")
-        print("    " + feature_importance(d, ex, err).round(3)
+        print("    " + feature_importance(d, ex, err, features=feats).round(3)
               .to_string().replace("\n", "\n    "))
 
     sm = pd.DataFrame(summaries)
@@ -303,9 +333,9 @@ def main():
             if s.empty:
                 continue
             rf = RandomForestClassifier(**RF_PARAMS).fit(
-                s[FEATURES].values, (s.form_label == err).astype(int).values)
+                s[feats].values, (s.form_label == err).astype(int).values)
             path = f"model_{ex}_{err}.joblib"
-            joblib.dump({"model": rf, "features": FEATURES,
+            joblib.dump({"model": rf, "features": feats,
                          "exercise": ex, "error": err}, path)
             print(f"  saved {path}")
 

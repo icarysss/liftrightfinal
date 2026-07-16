@@ -238,3 +238,67 @@ python liftright_train_loso.py --data master_labeled.csv --skip-sensor-check   #
 
 Outputs `loso_summary.csv` (headline table) and `loso_per_fold.csv` (every
 held-out participant's scores).
+
+---
+
+## 8. Deployment: on-device port (12-feature models)
+
+The two shipping models run **entirely on the phone** (Flutter/Dart), with no
+cloud and no ML runtime — the forests are exported to plain JSON and traversed
+in Dart (`lib/services/form_ai/`). Getting there required dropping two of the 16
+study features because they cannot be reproduced at **live** inference time:
+
+| Dropped feature(s) | Why it can't be computed live |
+|---|---|
+| `mean_offAxis`, `peak_offAxis`, `offAxis_range` | The firmware computes `offAxisDeg` (Slave, from a calibrated hinge axis) but **never transmits it** over BLE, and it has no faithful app-side reconstruction. |
+| `limb_is_left` | Derived at training time from the recording filename. Live, the app always reads the single `master` unit and the arm-side control is a manual label — no reliable runtime source. |
+
+The shipping models are therefore retrained on the **12 live-computable
+features** (`liftright_train_loso.DEPLOY_FEATURES`, via
+`python liftright_train_loso.py --deploy-features`). Dropping the four features
+did **not** cost accuracy:
+
+| Model | 16-feat (study) | **12-feat (deployed)** |
+|---|---|---|
+| bicep elbowdrift | 0.878 acc / 0.131 FA / 0.921 AUC | **0.885 / 0.131 / 0.925** |
+| tricep snapback | 0.863 acc / 0.134 FA / 0.928 AUC | **0.865 / 0.131 / 0.930** |
+| squat fastdescent | 0.739 / 0.371 FA | 0.759 / **0.341 FA — still not shipped** |
+
+### Live feature windowing
+
+The models were trained on `liftright_segmenter.segment_file()` (find_peaks,
+trough-to-trough windows). The only live-capable segmenter is
+`build_reps.RepSegmenter` (streaming hysteresis), whose raw active buffer spans
+only the ~35%→20% middle of a rep — which shifts every *extent*-based feature
+(rom, tempo, durations, gyro-RMS) off the training distribution. The live
+extractor (`liftright_live_features.FeatureSegmenter`, ported to
+`lib/services/form_ai/tier2_features.dart`) therefore **reconstructs the
+trough-to-trough window** from a rolling raw history before computing features,
+without touching the validated boundary detection. Residual gap after
+reconstruction: extent features match batch to ~0 on clean reps; a small
+`eccentric_ms`/`tempo_ratio` residual (~13%) remains from the trailing-rest
+boundary and should be re-checked once a **real** raw session is available (none
+exists in the repo — the parity above is validated on synthetic data via
+Python↔Dart port equality).
+
+### Port validation (hard gates, all passing)
+
+- **RF ↔ sklearn:** the Dart forest reproduces every entry in
+  `flutter_assets/golden_vectors.json` to within 1e-6 (measured **0.0**), flags
+  exact — including the mandatory float32-cast of the feature vector.
+  (`test/form_ai/golden_vectors_test.dart`, or
+  `dart run tool/validate_golden_vectors.dart`.)
+- **Dart features ↔ Python extractor:** rep count, `rom_deg`, and all 12 features
+  match to **0.0** on the synthetic parity fixture
+  (`test/form_ai/feature_parity_test.dart`).
+- **Combination engine:** tier-1 first; tier-2 (bicep/tricep only) only if tier-1
+  passes and it isn't rep 1 of the set; squat/RDL are tier-1 only, so
+  squat/fastdescent and squat/knees_past_toes are structurally unreachable
+  (`test/form_ai/engine_test.dart`).
+
+### Reproducing the deployment artifacts
+
+```bash
+python liftright_train_loso.py --data master_labeled.csv --deploy-features  # 12-feat LOSO
+python liftright_export_model.py --data master_labeled.csv                  # -> flutter_assets/*.json
+```

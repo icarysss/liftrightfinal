@@ -44,7 +44,13 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 
-from liftright_train_loso import (FEATURES, load, MODELS)
+from liftright_train_loso import (DEPLOY_FEATURES, load, MODELS)
+
+# The shipping models are trained on the live-computable feature subset only
+# (offAxis is never sent over BLE; limb_is_left has no reliable runtime source).
+# See DEPLOY_FEATURES in liftright_train_loso.py. FEATURES (the full 16) is NOT
+# used here - the Dart port must be fed exactly these features, in this order.
+FEATURES = DEPLOY_FEATURES
 
 # Only these ship. squat/fastdescent is excluded on purpose (see docstring).
 SHIPPING = [("bicep", "elbowdrift"), ("tricep", "snapback")]
